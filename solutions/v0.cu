@@ -32,7 +32,6 @@ __global__ void matmul_W4A16(const __half* x, const uint8_t* w_q, const __half* 
     extern __shared__ __align__(16) char smm[];
     __half* asub = reinterpret_cast<__half*>(smm);  // [group_size][TILE_XY_WITH_PADDING]
     __half* bsub = reinterpret_cast<__half*>(asub) + TILE_XY_WITH_PADDING * GROUP_SIZE;  // [group_size][TILE_XY_WITH_PADDING]
-    __half* ssub = reinterpret_cast<__half*>(bsub) + TILE_XY_WITH_PADDING * GROUP_SIZE;  // TILE_XY
     int row_block_start = blockIdx.y * TILE_XY, col_block_start = blockIdx.x * TILE_XY;
 
     float values[STRIDE_XY][STRIDE_XY] = { 0.0f, };
@@ -68,24 +67,27 @@ __global__ void matmul_W4A16(const __half* x, const uint8_t* w_q, const __half* 
             }
         }
 #pragma unroll
-	for (int j = 0; j < STRIDE_XY; ++j) {
-	    int c = (threadIdx.x + j * THREADS_XY);
-	    ssub[c] = scales[(col_block_start + c) * K / GROUP_SIZE + i];
-	}
         __syncthreads();
 
+	float ssub[STRIDE_XY];
 #pragma unroll
+	for (int j = 0; j < STRIDE_XY; ++j) {
+	    int c = (threadIdx.x * STRIDE_XY + j);
+	    ssub[j] = __half2float(scales[(col_block_start + c) * K / GROUP_SIZE + i]);
+	}
+	// NOTE(junhaozhang): donot unroll to save registers
         for (int l = 0; l < GROUP_SIZE; ++l) {
 #pragma unroll
-            for (int j = 0; j < STRIDE_XY; ++j) {
+            for (int k = 0; k < STRIDE_XY; ++k) {  // N-dimension
+                float product = __half2float(bsub[l * TILE_XY_WITH_PADDING + threadIdx.x * STRIDE_XY + k]) * ssub[k];
 #pragma unroll
-                for (int k = 0; k < STRIDE_XY; ++k) {
-                    // values[j][k] += (float)(asub[l * TILE_XY_WITH_PADDING + threadIdx.y * STRIDE_XY + j] * bsub[l * TILE_XY_WITH_PADDING + threadIdx.x * STRIDE_XY + k] * ssub[threadIdx.x * STRIDE_XY + k]);
-                    values[j][k] += __half2float(asub[l * TILE_XY_WITH_PADDING + threadIdx.y * STRIDE_XY + j]) * __half2float(bsub[l * TILE_XY_WITH_PADDING + threadIdx.x * STRIDE_XY + k]) * __half2float(ssub[threadIdx.x * STRIDE_XY + k]);
+                for (int j = 0; j < STRIDE_XY; ++j) {  // N-dimension
 		    // NOTE(junhaozhang): STRIDE_XY >= 4会有bank-conflicts(读取bsub时)
+                    values[j][k] += __half2float(asub[l * TILE_XY_WITH_PADDING + threadIdx.y * STRIDE_XY + j]) * product;
 		}
             }
         }
+#pragma unroll
         __syncthreads();
     }
 
@@ -104,7 +106,7 @@ extern "C" void solve(const __half* x, const uint8_t* w_q, const __half* scales,
     dim3 dimBlocks(THREADS_XY, THREADS_XY);
     if (M == 4096 && N == 4096 && K == 4096 && group_size == 128) [[likely]] {
         dim3 dimGrids((N + TILE_XY - 1) / TILE_XY, (M + TILE_XY - 1) / TILE_XY);
-	const int smm_size = (2 * TILE_XY_WITH_PADDING * group_size + TILE_XY) * sizeof(__half);
+	const int smm_size = (2 * TILE_XY_WITH_PADDING * group_size) * sizeof(__half);
         matmul_W4A16<4096, 4096, 4096, 128><<<dimGrids, dimBlocks, smm_size>>>(x, w_q, scales, y);
     } else {
         dim3 dimGrids((N + THREADS_XY - 1) / THREADS_XY, (M + THREADS_XY - 1) / THREADS_XY);
