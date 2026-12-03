@@ -20,9 +20,9 @@ __global__ void matmul_W4A16_naive(const __half* x, const uint8_t* w_q, const __
     for (int k = 0; k < K; ++k) {
         uint8_t u8 = w_q[c * K / 2 + (k / 2)];
         u8 = (((k % 2) == 0) ? (u8 >> 4) : u8);
-        __half w = (int8_t)(u8 & (uint8_t)0xf) - 8;
-        __half scale = scales[c * (K / group_size) + k / group_size];
-        value += (float)(x[r * K + k] * w * scale);  // NOTE(junhaozhang): 乘法使用half，但累加使用float以保证精度!
+        float w = (int8_t)(u8 & (uint8_t)0xf) - 8;
+        float scale = __half2float(scales[c * (K / group_size) + k / group_size]);
+        value += __half2float(x[r * K + k]) * w * scale;  // NOTE(junhaozhang): 乘法使用half，但累加使用float以保证精度!
     }
     y[r * N + c] = (__half)value;
 }
@@ -56,14 +56,14 @@ __global__ void matmul_W4A16(const __half* x, const uint8_t* w_q, const __half* 
             for (int k = 0; k < GROUP_SIZE / 2 / THREADS_XY / 4; ++k) {  // k direction, read 4 bytes per time.
                 int c2 = threadIdx.x * 4 + k * THREADS_XY * 4;  // 4 consecutive bytes
                 uchar4 q = *(uchar4*)(w_q + (col_block_start + r) * K / 2 + (i * GROUP_SIZE / 2 + c2));
-                bsub[(2 * c2 + 0) * TILE_XY_WITH_PADDING + r] = (int8_t)((q.x >> 4) & (uint8_t)0xf) - 8;  // TODO(junhaozhang): still 4-way bank-conflicts!
-                bsub[(2 * c2 + 1) * TILE_XY_WITH_PADDING + r] = (int8_t)(q.x & (uint8_t)0xf) - 8;
-                bsub[(2 * c2 + 2) * TILE_XY_WITH_PADDING + r] = (int8_t)((q.y >> 4) & (uint8_t)0xf) - 8;
-                bsub[(2 * c2 + 3) * TILE_XY_WITH_PADDING + r] = (int8_t)(q.y & (uint8_t)0xf) - 8;
-                bsub[(2 * c2 + 4) * TILE_XY_WITH_PADDING + r] = (int8_t)((q.z >> 4) & (uint8_t)0xf) - 8;
-                bsub[(2 * c2 + 5) * TILE_XY_WITH_PADDING + r] = (int8_t)(q.z & (uint8_t)0xf) - 8;
-                bsub[(2 * c2 + 6) * TILE_XY_WITH_PADDING + r] = (int8_t)((q.w >> 4) & (uint8_t)0xf) - 8;
-                bsub[(2 * c2 + 7) * TILE_XY_WITH_PADDING + r] = (int8_t)(q.w & (uint8_t)0xf) - 8;
+                bsub[(2 * c2 + 0) * TILE_XY_WITH_PADDING + (r ^ (threadIdx.x << 1))] = (int8_t)((q.x >> 4) & (uint8_t)0xf) - 8;  // 特殊swizzle
+                bsub[(2 * c2 + 1) * TILE_XY_WITH_PADDING + (r ^ (threadIdx.x << 1))] = (int8_t)(q.x & (uint8_t)0xf) - 8;
+                bsub[(2 * c2 + 2) * TILE_XY_WITH_PADDING + (r ^ (threadIdx.x << 1))] = (int8_t)((q.y >> 4) & (uint8_t)0xf) - 8;
+                bsub[(2 * c2 + 3) * TILE_XY_WITH_PADDING + (r ^ (threadIdx.x << 1))] = (int8_t)(q.y & (uint8_t)0xf) - 8;
+                bsub[(2 * c2 + 4) * TILE_XY_WITH_PADDING + (r ^ (threadIdx.x << 1))] = (int8_t)((q.z >> 4) & (uint8_t)0xf) - 8;
+                bsub[(2 * c2 + 5) * TILE_XY_WITH_PADDING + (r ^ (threadIdx.x << 1))] = (int8_t)(q.z & (uint8_t)0xf) - 8;
+                bsub[(2 * c2 + 6) * TILE_XY_WITH_PADDING + (r ^ (threadIdx.x << 1))] = (int8_t)((q.w >> 4) & (uint8_t)0xf) - 8;
+                bsub[(2 * c2 + 7) * TILE_XY_WITH_PADDING + (r ^ (threadIdx.x << 1))] = (int8_t)(q.w & (uint8_t)0xf) - 8;
             }
         }
 #pragma unroll
@@ -78,11 +78,18 @@ __global__ void matmul_W4A16(const __half* x, const uint8_t* w_q, const __half* 
 	// NOTE(junhaozhang): donot unroll to save registers
         for (int l = 0; l < GROUP_SIZE; ++l) {
 #pragma unroll
-            for (int k = 0; k < STRIDE_XY; ++k) {  // N-dimension
-                float product = __half2float(bsub[l * TILE_XY_WITH_PADDING + threadIdx.x * STRIDE_XY + k]) * ssub[k];
+            for (int k = 0; k < STRIDE_XY / 2; ++k) {  // N-dimension
+		const __half2 b2 = *reinterpret_cast<const __half2*>(
+				    &bsub[l * TILE_XY_WITH_PADDING + ((threadIdx.x * STRIDE_XY + 2 * k) ^ ((l >> 3) << 1))]);
+		const float b[2] = {__low2float(b2), __high2float(b2)};
 #pragma unroll
-                for (int j = 0; j < STRIDE_XY; ++j) {  // N-dimension
-                    values[j][k] += __half2float(asub[l * TILE_XY_WITH_PADDING + threadIdx.y * STRIDE_XY + j]) * product;
+		for (int m = 0; m < 2; ++m) {
+		    // NOTE(junhaozhang): STRIDE_XY超过2可导致bsub bank-conflicts
+                    float product = b[m] * ssub[2 * k + m];  // swizzle
+#pragma unroll
+                    for (int j = 0; j < STRIDE_XY; ++j) {  // N-dimension
+                        values[j][2 * k + m] += __half2float(asub[l * TILE_XY_WITH_PADDING + threadIdx.y * STRIDE_XY + j]) * product;
+	      	    }
 		}
             }
         }
@@ -94,7 +101,7 @@ __global__ void matmul_W4A16(const __half* x, const uint8_t* w_q, const __half* 
     for (int i = 0; i < STRIDE_XY; ++i) {
 #pragma unroll
         for (int j = 0; j < STRIDE_XY; ++j) {
-            y[(row_block_start + threadIdx.y * STRIDE_XY + i) * N + (col_block_start + threadIdx.x * STRIDE_XY + j)] = (__half)values[i][j];
+            y[(row_block_start + threadIdx.y * STRIDE_XY + i) * N + (col_block_start + threadIdx.x * STRIDE_XY + j)] = values[i][j];
         }
     }
 }
