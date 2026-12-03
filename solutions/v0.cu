@@ -6,7 +6,7 @@ const int STRIDE_XY = 2;  // 至少是2
 const int THREADS_XY = 16;  // 不超过16！只能是2的幂
 
 const int TILE_XY = STRIDE_XY * THREADS_XY;
-const int TILE_XY_WITH_PADDING = TILE_XY + 0;  // TODO: padding size
+const int TILE_XY_WITH_PADDING = TILE_XY + 2;
 
 __global__ void matmul_W4A16_naive(const __half* x, const uint8_t* w_q, const __half* scales, __half* y, int M, int N, int K, int group_size) {
     int r = blockIdx.y * blockDim.y + threadIdx.y;
@@ -56,7 +56,7 @@ __global__ void matmul_W4A16(const __half* x, const uint8_t* w_q, const __half* 
             for (int k = 0; k < GROUP_SIZE / 2 / THREADS_XY / 4; ++k) {  // k direction, read 4 bytes per time.
                 int c2 = threadIdx.x * 4 + k * THREADS_XY * 4;  // 4 consecutive bytes
                 uchar4 q = *(uchar4*)(w_q + (col_block_start + r) * K / 2 + (i * GROUP_SIZE / 2 + c2));
-                bsub[(2 * c2 + 0) * TILE_XY_WITH_PADDING + r] = (int8_t)((q.x >> 4) & (uint8_t)0xf) - 8;
+                bsub[(2 * c2 + 0) * TILE_XY_WITH_PADDING + r] = (int8_t)((q.x >> 4) & (uint8_t)0xf) - 8;  // TODO(junhaozhang): still 4-way bank-conflicts!
                 bsub[(2 * c2 + 1) * TILE_XY_WITH_PADDING + r] = (int8_t)(q.x & (uint8_t)0xf) - 8;
                 bsub[(2 * c2 + 2) * TILE_XY_WITH_PADDING + r] = (int8_t)((q.y >> 4) & (uint8_t)0xf) - 8;
                 bsub[(2 * c2 + 3) * TILE_XY_WITH_PADDING + r] = (int8_t)(q.y & (uint8_t)0xf) - 8;
@@ -82,7 +82,6 @@ __global__ void matmul_W4A16(const __half* x, const uint8_t* w_q, const __half* 
                 float product = __half2float(bsub[l * TILE_XY_WITH_PADDING + threadIdx.x * STRIDE_XY + k]) * ssub[k];
 #pragma unroll
                 for (int j = 0; j < STRIDE_XY; ++j) {  // N-dimension
-		    // NOTE(junhaozhang): STRIDE_XY >= 4会有bank-conflicts(读取bsub时)
                     values[j][k] += __half2float(asub[l * TILE_XY_WITH_PADDING + threadIdx.y * STRIDE_XY + j]) * product;
 		}
             }
